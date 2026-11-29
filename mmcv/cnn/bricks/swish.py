@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from mmengine.registry import MODELS
 
 
@@ -13,6 +14,12 @@ class Swish(nn.Module):
     .. math::
         Swish(x) = x * Sigmoid(x)
 
+    This is the function PyTorch calls SiLU. It is computed with
+    :func:`torch.nn.functional.silu`, one fused kernel that keeps only ``x``
+    for the backward pass, instead of a sigmoid and a multiplication that
+    keep both ``x`` and ``Sigmoid(x)``. The results agree to floating point
+    rounding.
+
     Returns:
         Tensor: The output tensor.
     """
@@ -21,4 +28,4 @@ class Swish(nn.Module):
         super().__init__()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return x * torch.sigmoid(x)
+        return F.silu(x)
