@@ -182,3 +182,24 @@ class TestMdconv:
             with autocast(enabled=True):
                 self._test_amp_mdconv(torch.float, device=device)
                 self._test_amp_mdconv(torch.half, device=device)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason='requires CUDA support')
+def test_mdconv_channels_last():
+    """Inputs in the channels_last memory format give the same result."""
+    from mmcv.ops import ModulatedDeformConv2dPack
+    torch.manual_seed(0)
+    layer = ModulatedDeformConv2dPack(4, 6, 3, padding=1).cuda()
+    x = torch.randn(2, 4, 9, 7, device='cuda')
+    outs, grads = [], []
+    for fmt in (torch.contiguous_format, torch.channels_last):
+        xi = x.clone().contiguous(memory_format=fmt).requires_grad_()
+        layer.zero_grad()
+        out = layer(xi)
+        out.backward(torch.ones_like(out))
+        outs.append(out)
+        grads.append((xi.grad, layer.weight.grad.clone()))
+    torch.testing.assert_close(outs[1], outs[0])
+    for a, b in zip(grads[1], grads[0]):
+        torch.testing.assert_close(a, b)

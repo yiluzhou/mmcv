@@ -137,6 +137,13 @@ class ModulatedDeformConv2dFunction(Function):
         weight = weight.type_as(input)
         bias = bias.type_as(input)  # type: ignore
         mask = mask.type_as(input)
+        if ctx.device != 'npu':
+            # the kernels index NCHW memory directly; accept other memory
+            # formats (e.g. channels_last) by converting them
+            input = input.contiguous()
+            offset = offset.contiguous()
+            mask = mask.contiguous()
+            weight = weight.contiguous()
         if ctx.device == 'npu':
             output = ModulatedDeformConv2dFunction._npu_forward(
                 ctx, input, offset, mask, weight, bias)

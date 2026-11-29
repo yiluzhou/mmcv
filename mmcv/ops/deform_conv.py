@@ -102,6 +102,12 @@ class DeformConv2dFunction(Function):
         # whatever the pytorch version is.
         input = input.type_as(offset)
         weight = weight.type_as(input)
+        if ctx.device != 'npu':
+            # the kernels index NCHW memory directly; accept other memory
+            # formats (e.g. channels_last) by converting them
+            input = input.contiguous()
+            offset = offset.contiguous()
+            weight = weight.contiguous()
         if ctx.device == 'npu':
             mask_shape, _ = torch.chunk(offset, 2, dim=1)
             mask = torch.ones_like(mask_shape).to(input.device)
