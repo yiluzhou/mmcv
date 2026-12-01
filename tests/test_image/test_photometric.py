@@ -415,6 +415,14 @@ class TestPhotometric:
             cv2_res = mmcv.adjust_hue(self.img, hue_factor=i)
             assert np.allclose(pil_res, cv2_res, atol=10.0)
 
+        # a negative Python float shifts the hue backwards (NumPy 2 raised
+        # OverflowError converting it to uint8)
+        for backend in ['cv2', 'pillow']:
+            res = mmcv.adjust_hue(self.img, hue_factor=-0.2, backend=backend)
+            ref = mmcv.adjust_hue(
+                self.img, hue_factor=np.float64(-0.2), backend=backend)
+            assert np.array_equal(res, ref)
+
         # test pillow backend
         with pytest.raises(AssertionError):
             mmcv.adjust_hue(
