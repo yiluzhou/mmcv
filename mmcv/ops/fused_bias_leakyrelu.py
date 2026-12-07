@@ -258,8 +258,8 @@ def fused_bias_leakyrelu(input: torch.Tensor,
         torch.Tensor: Feature map after non-linear activation.
     """
 
-    if (not input.is_cuda) and (not input.is_musa) and \
-            input.device.type != 'npu':
+    # `Tensor.is_musa` exists only with torch_musa installed
+    if input.device.type not in ('cuda', 'musa', 'npu'):
         return bias_leakyrelu_ref(input, bias, negative_slope, scale)
 
     return FusedBiasLeakyReLUFunction.apply(input, bias.to(input.dtype),
