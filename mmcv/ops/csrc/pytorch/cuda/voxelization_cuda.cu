@@ -53,96 +53,66 @@ int HardVoxelizeForwardCUDAKernelLauncher(
 
   AT_CUDA_CHECK(cudaGetLastError());
 
-  // 2. map point to the idx of the corresponding voxel, find duplicate coor
-  // create some temporary variables
-  auto point_to_pointidx = -at::ones(
-      {
-          num_points,
-      },
-      points.options().dtype(at::kInt));
-  auto point_to_voxelidx = -at::ones(
-      {
-          num_points,
-      },
-      points.options().dtype(at::kInt));
+  // 2. Group the points by voxel. Same result as the original kernels
+  // (each point compared with every earlier point, then a single-thread pass
+  // that numbers the voxels), in parallel with a stable sort:
+  //  - a point's place in its voxel is the number of earlier points in the
+  //    same voxel; points from place max_points on are dropped;
+  //  - voxels are numbered in the order of their first point; voxels from
+  //    number max_voxels on are dropped with all their points;
+  //  - a voxel's coordinates are those of its first point.
+  auto valid_idx = at::nonzero(temp_coors.select(1, 0) != -1).squeeze(1);
+  const int64_t num_valid = valid_idx.numel();
+  if (num_valid == 0) return 0;
+  auto long_opts = valid_idx.options();
+  auto c = temp_coors.index_select(0, valid_idx).to(at::kLong);
+  // coordinates are (z, y, x), each within the grid
+  auto key = (c.select(1, 0) * grid_y + c.select(1, 1)) * grid_x +
+             c.select(1, 2);
+  // stable: points of the same voxel stay in index order
+  auto sorted = at::sort(key, /*stable=*/true, /*dim=*/0,
+                         /*descending=*/false);
+  auto sorted_key = std::get<0>(sorted);
+  auto sorted_pt = valid_idx.index_select(0, std::get<1>(sorted));
+  auto is_start = at::ones({num_valid}, long_opts.dtype(at::kBool));
+  if (num_valid > 1) {
+    is_start.slice(0, 1).copy_(sorted_key.slice(0, 1) !=
+                               sorted_key.slice(0, 0, num_valid - 1));
+  }
+  auto start_pos = at::nonzero(is_start).squeeze(1);  // first of each voxel
+  const int64_t num_groups = start_pos.numel();
+  auto group = at::cumsum(is_start.to(at::kLong), 0) - 1;
+  auto place = at::arange(num_valid, long_opts) - start_pos.index_select(0, group);
+  auto first_pt = sorted_pt.index_select(0, start_pos);
+  // voxel number of each group: the rank of its first point
+  auto group_order = std::get<1>(at::sort(first_pt));
+  auto group_vid = at::empty_like(group_order);
+  group_vid.index_put_({group_order}, at::arange(num_groups, long_opts));
+  const int64_t voxel_num = std::min<int64_t>(num_groups, max_voxels);
 
-  dim3 map_grid(std::min(at::cuda::ATenCeilDiv(num_points, 512), 4096));
-  dim3 map_block(512);
+  // 3. copy point features to voxels
+  auto vid = group_vid.index_select(0, group);
+  auto keep = (place < max_points) & (vid < max_voxels);
+  auto kept_pt = sorted_pt.masked_select(keep);
+  auto slot = vid.masked_select(keep) * max_points + place.masked_select(keep);
+  voxels.view({-1, num_features})
+      .index_copy_(0, slot, points.index_select(0, kept_pt));
 
-  AT_DISPATCH_ALL_TYPES(
-      temp_coors.scalar_type(), "determin_duplicate", ([&] {
-        point_to_voxelidx_kernel<int><<<map_grid, map_block, 0, stream>>>(
-            temp_coors.contiguous().data_ptr<int>(),
-            point_to_voxelidx.contiguous().data_ptr<int>(),
-            point_to_pointidx.contiguous().data_ptr<int>(), max_points,
-            max_voxels, num_points, NDim);
-      }));
-
-  AT_CUDA_CHECK(cudaGetLastError());
-
-  // 3. determine voxel num and voxel's coor index
-  // make the logic in the CUDA device could accelerate about 10 times
-  auto coor_to_voxelidx = -at::ones(
-      {
-          num_points,
-      },
-      points.options().dtype(at::kInt));
-  auto voxel_num = at::zeros(
-      {
-          1,
-      },
-      points.options().dtype(at::kInt));  // must be zero from the beginning
-
-  AT_DISPATCH_ALL_TYPES(temp_coors.scalar_type(), "determin_duplicate", ([&] {
-                          determin_voxel_num<int><<<1, 1, 0, stream>>>(
-                              num_points_per_voxel.contiguous().data_ptr<int>(),
-                              point_to_voxelidx.contiguous().data_ptr<int>(),
-                              point_to_pointidx.contiguous().data_ptr<int>(),
-                              coor_to_voxelidx.contiguous().data_ptr<int>(),
-                              voxel_num.contiguous().data_ptr<int>(),
-                              max_points, max_voxels, num_points);
-                        }));
-
-  AT_CUDA_CHECK(cudaGetLastError());
-
-  // 4. copy point features to voxels
-  // Step 4 & 5 could be parallel
-  auto pts_output_size = num_points * num_features;
-  dim3 cp_grid(std::min(at::cuda::ATenCeilDiv(pts_output_size, 512), 4096));
-  dim3 cp_block(512);
-  AT_DISPATCH_ALL_TYPES(
-      points.scalar_type(), "assign_point_to_voxel", ([&] {
-        assign_point_to_voxel<float, int><<<cp_grid, cp_block, 0, stream>>>(
-            pts_output_size, points.contiguous().data_ptr<float>(),
-            point_to_voxelidx.contiguous().data_ptr<int>(),
-            coor_to_voxelidx.contiguous().data_ptr<int>(),
-            voxels.contiguous().data_ptr<float>(), max_points, num_features,
-            num_points, NDim);
-      }));
-  //   cudaDeviceSynchronize();
-  //   AT_CUDA_CHECK(cudaGetLastError());
-
-  // 5. copy coors of each voxels
-  auto coors_output_size = num_points * NDim;
-  dim3 coors_cp_grid(
-      std::min(at::cuda::ATenCeilDiv(coors_output_size, 512), 4096));
-  dim3 coors_cp_block(512);
-  AT_DISPATCH_ALL_TYPES(
-      points.scalar_type(), "assign_point_to_voxel", ([&] {
-        assign_voxel_coors<float, int>
-            <<<coors_cp_grid, coors_cp_block, 0, stream>>>(
-                coors_output_size, temp_coors.contiguous().data_ptr<int>(),
-                point_to_voxelidx.contiguous().data_ptr<int>(),
-                coor_to_voxelidx.contiguous().data_ptr<int>(),
-                coors.contiguous().data_ptr<int>(), num_points, NDim);
-      }));
+  // 4. coordinates and number of points of each voxel
+  auto group_keep = group_vid < max_voxels;
+  auto kept_vid = group_vid.masked_select(group_keep);
+  coors.index_copy_(
+      0, kept_vid,
+      temp_coors.index_select(0, first_pt.masked_select(group_keep)));
+  auto ends = at::cat({start_pos.slice(0, 1),
+                       at::full({1}, num_valid, long_opts)});
+  auto group_size = (ends - start_pos).clamp_max(max_points);
+  num_points_per_voxel.index_copy_(
+      0, kept_vid,
+      group_size.masked_select(group_keep).to(num_points_per_voxel.dtype()));
 
   AT_CUDA_CHECK(cudaGetLastError());
-
-  auto voxel_num_cpu = voxel_num.to(at::kCPU);
-  int voxel_num_int = voxel_num_cpu.data_ptr<int>()[0];
-
-  return voxel_num_int;
+  return static_cast<int>(voxel_num);
 }
 
 int NondeterministicHardVoxelizeForwardCUDAKernelLauncher(
